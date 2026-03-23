@@ -14,6 +14,7 @@ using System.Reflection;
 using System.Security;
 using System.Xml.Serialization;
 using XnaToFna.ProxyForms;
+using BclEnum = System.Enum;
 //using XnaToFna.XEX;
 
 namespace XnaToFna
@@ -42,6 +43,33 @@ namespace XnaToFna
         public static readonly Assembly ThisAssembly = Assembly.GetExecutingAssembly();
         public static readonly string ThisAssemblyName = ThisAssembly.GetName().Name;
         public static readonly Version Version = ThisAssembly.GetName().Version;
+        private static class RelinkTargets
+        {
+            public const string Helper = "XnaToFna.XnaToFnaHelper";
+            public const string Game = "XnaToFna.XnaToFnaGame";
+            public const string ProxyControl = "XnaToFna.ProxyForms.Control";
+            public const string ProxyForm = "XnaToFna.ProxyForms.Form";
+            public const string ProxyFormClosingEventHandler = "XnaToFna.ProxyForms.FormClosingEventHandler";
+            public const string ProxyReflectionFieldInfoHelper = "XnaToFna.ProxyReflection.FieldInfoHelper";
+            public const string BinaryFormatterHelper = "XnaToFna.BinaryFormatterHelper";
+            public const string X360Helper = "XnaToFna.X360Helper";
+            public const string AncientMysteriesReplacements = "XnaToFna.AncientMysteriesReplacements";
+        }
+        private static class AncientMysteriesIds
+        {
+            public const string StringHandlerType = "AncientMysteries.Utilities.AMStringHandler";
+            public const string ModType = "AncientMysteries.AncientMysteriesMod";
+            public const string UpdateModDisplayNameMethod = "g__UpdateModDisplayName|17_0";
+            public const string HookPatchType = "AncientMysteries.Hook.Patches.LSItem_Draw";
+            public const string GetNameMethod = "g__GetName|2_0";
+            public const string ModuleType = "AncientMysteries.Module";
+            public const string InitializeMethod = "Initialize";
+            public const string GetNameRelinkSource = "System.String AncientMysteries.Hook.Patches.LSItem_Draw::<Postfix>g__GetName|2_0(System.Single)";
+            public const string UpdateModDisplayNameTranspilerSource = "System.Void AncientMysteries.AncientMysteriesMod::<Hooks_OnUpdate>g__UpdateModDisplayName|17_0()";
+            public const string GetNameTranspilerSource = "System.String AncientMysteries.Hook.Patches.LSItem_Draw::<Postfix>g__GetName|2_0(System.Single)";
+            public const string InitializeTranspilerSource = "System.Void AncientMysteries.Module::Initialize()";
+            public const string HooksOnUpdateTranspilerSource = "System.Void AncientMysteries.AncientMysteriesMod::Hooks_OnUpdate()";
+        }
         public readonly ModuleDefinition ThisModule;
         public List<XnaToFnaMapping> Mappings;
         public XnaToFnaModder Modder;
@@ -70,6 +98,85 @@ namespace XnaToFna
         public ILPlatform PreferredPlatform;
         public static Assembly Aassembly;
         public static int RemapVersion = 27;
+
+        private void AddRelink(string source, string targetType, string targetMember) =>
+            Modder.RelinkMap[source] = new RelinkMapEntry(targetType, targetMember);
+
+        private void AddRelink(string source, string targetType) =>
+            Modder.RelinkMap[source] = targetType;
+
+        private void AddTranspiler(string source, MethodInfo method) =>
+            Modder.TranspilerMap[source] = new TranspilerMapEntry(method);
+
+        private static MethodInfo GetRequiredUtilMethod(string name) =>
+            typeof(XnaToFnaUtil).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException($"Could not find helper patch method '{name}'.");
+
+        private void AddStubXdkRelinks(Type type)
+        {
+            string fullName = type.FullName;
+            if (!fullName.StartsWith("XnaToFna.StubXDK."))
+                return;
+
+            AddRelink("Microsoft.Xna.Framework." + fullName.Substring(17), fullName);
+
+            foreach (MethodInfo method in type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                MonoModHook customAttribute = method.GetCustomAttribute<MonoModHook>();
+                if (customAttribute != null)
+                    Modder.RelinkMap[customAttribute.FindableID] = new RelinkMapEntry(fullName, method.GetFindableID(withType: false));
+            }
+
+            foreach (ConstructorInfo constructor in type.GetConstructors(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                MonoModHook customAttribute = constructor.GetCustomAttribute<MonoModHook>();
+                if (customAttribute != null)
+                    Modder.RelinkMap[customAttribute.FindableID] = new RelinkMapEntry(fullName, constructor.GetFindableID(withType: false));
+            }
+        }
+
+        private static void ClearMethodBody(MethodDefinition method)
+        {
+            method.Body.Instructions.Clear();
+            method.Body.Variables.Clear();
+            method.Body.ExceptionHandlers.Clear();
+        }
+
+        private static void ReplaceMethodBodyWithReturn(MethodDefinition method, bool returnEmptyString = false)
+        {
+            ClearMethodBody(method);
+
+            ILProcessor il = method.Body.GetILProcessor();
+            if (returnEmptyString)
+                il.Append(il.Create(OpCodes.Ldstr, string.Empty));
+
+            il.Append(il.Create(OpCodes.Ret));
+        }
+
+        private static bool IsAncientMysteriesSpecialMethod(TypeDefinition type, MethodDefinition method) =>
+            (type.FullName == AncientMysteriesIds.ModType &&
+             method.Name.Contains(AncientMysteriesIds.UpdateModDisplayNameMethod)) ||
+            (type.FullName == AncientMysteriesIds.HookPatchType &&
+             method.Name.Contains(AncientMysteriesIds.GetNameMethod));
+
+        private static bool TryRemoveAncientMysteriesStringHandler(ModuleDefinition module, TypeDefinition type)
+        {
+            if (type.FullName != AncientMysteriesIds.StringHandlerType)
+                return false;
+
+            Console.WriteLine($"Attempting full removal of struct: {AncientMysteriesIds.StringHandlerType}");
+
+            bool removed = module.Types.Remove(type);
+            if (!removed)
+            {
+                foreach (TypeDefinition topLevelType in module.Types)
+                    topLevelType.NestedTypes.Remove(type);
+            }
+
+            Console.WriteLine(removed ? "Type removed from collection." : "Type was nested or not found in top-level.");
+            return true;
+        }
+
         public void Stub(ModuleDefinition mod)
         {
             Log(string.Format("[Stub] Stubbing {0}", mod.Assembly.Name.Name));
@@ -134,77 +241,52 @@ namespace XnaToFna
         //}
         public void SetupHelperRelinker()
         {
-            Modder.RelinkMap["System.Void Microsoft.Xna.Framework.Game::.ctor()"] = new RelinkMapEntry("XnaToFna.XnaToFnaGame", "System.Void .ctor()");
+            AddRelink("System.Void Microsoft.Xna.Framework.Game::.ctor()", RelinkTargets.Game, "System.Void .ctor()");
             foreach (MethodInfo method in typeof(XnaToFnaGame).GetMethods(BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
-                Modder.RelinkMap[method.GetFindableID(type: "Microsoft.Xna.Framework.Game")] = new RelinkMapEntry("XnaToFna.XnaToFnaGame", method.GetFindableID(withType: false));
-            Modder.RelinkMap["System.IntPtr Microsoft.Xna.Framework.GameWindow::get_Handle()"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.IntPtr GetProxyFormHandle(Microsoft.Xna.Framework.GameWindow)");
-            Modder.RelinkMap["System.Void Microsoft.Xna.Framework.GraphicsDeviceManager::ApplyChanges()"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void ApplyChanges(Microsoft.Xna.Framework.GraphicsDeviceManager)");
+                AddRelink(method.GetFindableID(type: "Microsoft.Xna.Framework.Game"), RelinkTargets.Game, method.GetFindableID(withType: false));
+            AddRelink("System.IntPtr Microsoft.Xna.Framework.GameWindow::get_Handle()", RelinkTargets.Helper, "System.IntPtr GetProxyFormHandle(Microsoft.Xna.Framework.GameWindow)");
+            AddRelink("System.Void Microsoft.Xna.Framework.GraphicsDeviceManager::ApplyChanges()", RelinkTargets.Helper, "System.Void ApplyChanges(Microsoft.Xna.Framework.GraphicsDeviceManager)");
             foreach (Type type in typeof(Form).Assembly.SaferGetTypes())
-            {
-                //else if (fullName.StartsWith("XnaToFna.ProxyDrawing."))
-                //   this.Modder.RelinkMap["System.Drawing." + fullName.Substring(22)] = fullName;
-                string fullName = type.FullName;
-                //if (fullName.StartsWith("XnaToFna.ProxyForms."))
-                //    this.Modder.RelinkMap["System.Windows.Forms." + fullName.Substring(20)] = fullName;
-                //else if (fullName.StartsWith("XnaToFna.ProxyDInput."))
-                //    this.Modder.RelinkMap[fullName.Substring(21)] = fullName;
-                if (fullName.StartsWith("XnaToFna.StubXDK."))
-                {
-                    Modder.RelinkMap["Microsoft.Xna.Framework." + fullName.Substring(17)] = fullName;
-                    foreach (MethodInfo method in type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
-                    {
-                        MonoModHook customAttribute = method.GetCustomAttribute<MonoModHook>();
-                        if (customAttribute != null)
-                            Modder.RelinkMap[customAttribute.FindableID] = new RelinkMapEntry(fullName, method.GetFindableID(withType: false));
-                    }
-                    foreach (ConstructorInfo constructor in type.GetConstructors(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
-                    {
-                        MonoModHook customAttribute = constructor.GetCustomAttribute<MonoModHook>();
-                        if (customAttribute != null)
-                            Modder.RelinkMap[customAttribute.FindableID] = new RelinkMapEntry(fullName, constructor.GetFindableID(withType: false));
-                    }
-                }
-            }
-            Modder.RelinkMap["System.Windows.Forms.FormClosingEventHandler"] = "XnaToFna.ProxyForms.FormClosingEventHandler";
-            Modder.RelinkMap["System.Windows.Forms.Form"] = "XnaToFna.ProxyForms.Form";
-            Modder.RelinkMap["System.Windows.Forms.Control"] = "XnaToFna.ProxyForms.Control";
-            Modder.RelinkMap["System.Windows.Forms.Control System.Windows.Forms.Control::FromHandle(System.IntPtr)"] = new RelinkMapEntry("XnaToFna.ProxyForms.Control", "XnaToFna.ProxyForms.Control FromHandle(System.IntPtr)");
+                AddStubXdkRelinks(type);
+            AddRelink("System.Windows.Forms.FormClosingEventHandler", RelinkTargets.ProxyFormClosingEventHandler);
+            AddRelink("System.Windows.Forms.Form", RelinkTargets.ProxyForm);
+            AddRelink("System.Windows.Forms.Control", RelinkTargets.ProxyControl);
+            AddRelink("System.Windows.Forms.Control System.Windows.Forms.Control::FromHandle(System.IntPtr)", RelinkTargets.ProxyControl, "XnaToFna.ProxyForms.Control FromHandle(System.IntPtr)");
             //Dans thing ReadAllLines 
-            Modder.RelinkMap["System.IO.DirectoryInfo System.IO.Directory::CreateDirectory(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.IO.DirectoryInfo DirectoryCreateDirectory(System.String)");
-            Modder.RelinkMap["System.Boolean System.IO.Directory::Exists(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Boolean DirectoryExists(System.String)");
-            Modder.RelinkMap["System.String[] System.IO.Directory::GetFiles(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.String[] DirectoryGetFiles(System.String)");
-            Modder.RelinkMap["System.Void System.IO.Directory::Delete(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void DirectoryDelete(System.String)");
-            Modder.RelinkMap["System.String System.IO.Directory::GetCurrentDirectory()"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.String GetCurrentDirectory()");
-            Modder.RelinkMap["System.String[] System.IO.Directory::GetFiles(System.String,System.String,System.IO.SearchOption)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.String[] GetFiles(System.String,System.String,System.IO.SearchOption)");
+            AddRelink("System.IO.DirectoryInfo System.IO.Directory::CreateDirectory(System.String)", RelinkTargets.Helper, "System.IO.DirectoryInfo DirectoryCreateDirectory(System.String)");
+            AddRelink("System.Boolean System.IO.Directory::Exists(System.String)", RelinkTargets.Helper, "System.Boolean DirectoryExists(System.String)");
+            AddRelink("System.String[] System.IO.Directory::GetFiles(System.String)", RelinkTargets.Helper, "System.String[] DirectoryGetFiles(System.String)");
+            AddRelink("System.Void System.IO.Directory::Delete(System.String)", RelinkTargets.Helper, "System.Void DirectoryDelete(System.String)");
+            AddRelink("System.String System.IO.Directory::GetCurrentDirectory()", RelinkTargets.Helper, "System.String GetCurrentDirectory()");
+            AddRelink("System.String[] System.IO.Directory::GetFiles(System.String,System.String,System.IO.SearchOption)", RelinkTargets.Helper, "System.String[] GetFiles(System.String,System.String,System.IO.SearchOption)");
 
 
-            Modder.RelinkMap["System.Void System.IO.File::SetAttributes(System.String,System.IO.FileAttributes)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void FileSetAttributes(System.String,System.IO.FileAttributes)");
-            Modder.RelinkMap["System.String System.IO.File::ReadAllText(System.String,System.Text.Encoding)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void FileReadAllText(System.String,System.Text.Encoding)");
+            AddRelink("System.Void System.IO.File::SetAttributes(System.String,System.IO.FileAttributes)", RelinkTargets.Helper, "System.Void FileSetAttributes(System.String,System.IO.FileAttributes)");
+            AddRelink("System.String System.IO.File::ReadAllText(System.String,System.Text.Encoding)", RelinkTargets.Helper, "System.Void FileReadAllText(System.String,System.Text.Encoding)");
 
-            Modder.RelinkMap["System.Void System.IO.File::Delete(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void FileDelete(System.String)");
-            Modder.RelinkMap["System.Void System.IO.File::WriteAllText(System.String,System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void FileWriteAllText(System.String,System.String)");
-            Modder.RelinkMap["System.Void System.IO.File::WriteAllLines(System.String,System.String[])"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void FileWriteAllLines(System.String,System.String[])");
-            Modder.RelinkMap["System.String[] System.IO.File::ReadAllLines(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.String[] FileReadAllLines(System.String)");
-            Modder.RelinkMap["System.Boolean System.IO.File::Exists(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Boolean FileExists(System.String)");
+            AddRelink("System.Void System.IO.File::Delete(System.String)", RelinkTargets.Helper, "System.Void FileDelete(System.String)");
+            AddRelink("System.Void System.IO.File::WriteAllText(System.String,System.String)", RelinkTargets.Helper, "System.Void FileWriteAllText(System.String,System.String)");
+            AddRelink("System.Void System.IO.File::WriteAllLines(System.String,System.String[])", RelinkTargets.Helper, "System.Void FileWriteAllLines(System.String,System.String[])");
+            AddRelink("System.String[] System.IO.File::ReadAllLines(System.String)", RelinkTargets.Helper, "System.String[] FileReadAllLines(System.String)");
+            AddRelink("System.Boolean System.IO.File::Exists(System.String)", RelinkTargets.Helper, "System.Boolean FileExists(System.String)");
 
-            Modder.RelinkMap["System.Void System.IO.File::Copy(System.String,System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void FileCopy(System.String,System.String)");
-            Modder.RelinkMap["System.Void System.IO.File::Copy(System.String,System.String,System.Boolean)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void FileCopy(System.String,System.String,System.Boolean)");
+            AddRelink("System.Void System.IO.File::Copy(System.String,System.String)", RelinkTargets.Helper, "System.Void FileCopy(System.String,System.String)");
+            AddRelink("System.Void System.IO.File::Copy(System.String,System.String,System.Boolean)", RelinkTargets.Helper, "System.Void FileCopy(System.String,System.String,System.Boolean)");
 
-            Modder.RelinkMap["System.String System.IO.Path::Combine(System.String,System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.String Combine(System.String,System.String)");
+            AddRelink("System.String System.IO.Path::Combine(System.String,System.String)", RelinkTargets.Helper, "System.String Combine(System.String,System.String)");
 
-            Modder.RelinkMap["System.Byte[] System.IO.File::ReadAllBytes(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Byte[] FileReadAllBytes(System.String)"); //idk
-            Modder.RelinkMap["System.String System.IO.File::ReadAllText(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.String FileReadAllText(System.String)");
-            Modder.RelinkMap["System.String System.IO.File::ReadAllText(System.String)"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.String FileReadAllText(System.String)");
+            AddRelink("System.Byte[] System.IO.File::ReadAllBytes(System.String)", RelinkTargets.Helper, "System.Byte[] FileReadAllBytes(System.String)"); //idk
+            AddRelink("System.String System.IO.File::ReadAllText(System.String)", RelinkTargets.Helper, "System.String FileReadAllText(System.String)");
 
 
-            Modder.RelinkMap["System.Reflection.MethodInfo System.Type::GetMethod(System.String,System.Reflection.BindingFlags)"] = new RelinkMapEntry("XnaToFna.ProxyReflection.FieldInfoHelper", "System.Reflection.MethodInfo GetMethod(System.Type,System.String,System.Reflection.BindingFlags)");
+            AddRelink("System.Reflection.MethodInfo System.Type::GetMethod(System.String,System.Reflection.BindingFlags)", RelinkTargets.ProxyReflectionFieldInfoHelper, "System.Reflection.MethodInfo GetMethod(System.Type,System.String,System.Reflection.BindingFlags)");
 
-            Modder.RelinkMap["System.Reflection.FieldInfo System.Type::GetField(System.String,System.Reflection.BindingFlags)"] = new RelinkMapEntry("XnaToFna.ProxyReflection.FieldInfoHelper", "System.Reflection.FieldInfo GetField(System.Type,System.String,System.Reflection.BindingFlags)");
+            AddRelink("System.Reflection.FieldInfo System.Type::GetField(System.String,System.Reflection.BindingFlags)", RelinkTargets.ProxyReflectionFieldInfoHelper, "System.Reflection.FieldInfo GetField(System.Type,System.String,System.Reflection.BindingFlags)");
             //Mod Stuff 
-            Modder.RelinkMap["System.Void DuckGame.HaloWeapons.Resources::LoadShaders()"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.Void DoNothing()");
+            AddRelink("System.Void DuckGame.HaloWeapons.Resources::LoadShaders()", RelinkTargets.Helper, "System.Void DoNothing()");
 
-            MethodInfo TryCatchPatch = typeof(XnaToFnaUtil).GetMethod("AddTryCatchPatch", BindingFlags.NonPublic | BindingFlags.Static);
-            Modder.TranspilerMap["System.Void DuckGame.HaloWeapons.Skins::AddCredits(System.Int32)"] = new TranspilerMapEntry(TryCatchPatch);
+            MethodInfo TryCatchPatch = GetRequiredUtilMethod("AddTryCatchPatch");
+            AddTranspiler("System.Void DuckGame.HaloWeapons.Skins::AddCredits(System.Int32)", TryCatchPatch);
 
             Modder.TranspilerMap["System.Single DuckGame.ExtraStuff.EMusic::get_progress()"] = new TranspilerMapEntry(TryCatchPatch);
             Modder.TranspilerMap["System.TimeSpan DuckGame.ExtraStuff.EMusic::get_length()"] = new TranspilerMapEntry(TryCatchPatch);
@@ -232,31 +314,31 @@ namespace XnaToFna
             //Gatling Guns [2395356716]   Phasaber.OnPressAction
             Modder.TranspilerMap["System.Void DuckGame.GatlingGuns.Phasaber::OnPressAction()"] = new TranspilerMapEntry(TryCatchPatch);
 
-            Modder.TranspilerMap["System.Void DuckGame.C44P.C4::Update()"] = new TranspilerMapEntry(typeof(XnaToFnaUtil).GetMethod("C4PP_C4_Update", BindingFlags.NonPublic | BindingFlags.Static));
+            AddTranspiler("System.Void DuckGame.C44P.C4::Update()", GetRequiredUtilMethod("C4PP_C4_Update"));
 
-            Modder.TranspilerMap["System.Void DuckGame.JamMod.Banjoo::OnPressAction()"] = new TranspilerMapEntry(typeof(XnaToFnaUtil).GetMethod("JamMod_Banjoo_OnPressAction", BindingFlags.NonPublic | BindingFlags.Static));
+            AddTranspiler("System.Void DuckGame.JamMod.Banjoo::OnPressAction()", GetRequiredUtilMethod("JamMod_Banjoo_OnPressAction"));
             Modder.TranspilerMap["System.Void DuckGame.JamMod.Schnitzel::OnPressAction()"] = new TranspilerMapEntry(TryCatchPatch);
 
             //JamMod_Schnitzel_OnPressAction
             //Modder.TranspilerMap["System.Void DuckGame.JamMod.AK47W::OnHoldAction()"] = new TranspilerMapEntry(typeof(XnaToFnaUtil).GetMethod("JamTranspile")); example
 
             if (HookIsTrialMode)
-                Modder.RelinkMap["System.Boolean Microsoft.Xna.Framework.GamerServices.Guide::get_IsTrialMode()"] = new RelinkMapEntry("XnaToFna.XnaToFnaHelper", "System.IntPtr get_IsTrialMode()");
+                AddRelink("System.Boolean Microsoft.Xna.Framework.GamerServices.Guide::get_IsTrialMode()", RelinkTargets.Helper, "System.IntPtr get_IsTrialMode()");
             if (HookBinaryFormatter)
             {
-                Modder.RelinkMap["System.Void System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::.ctor()"] = new RelinkMapEntry("XnaToFna.BinaryFormatterHelper", "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter Create()");
-                Modder.RelinkMap["System.Void System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::.ctor(System.Runtime.Serialization.ISurrogateSelector,System.Runtime.Serialization.StreamingContext)"] = new RelinkMapEntry("XnaToFna.BinaryFormatterHelper", "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter Create(System.Runtime.Serialization.ISurrogateSelector,System.Runtime.Serialization.StreamingContext)");
-                Modder.RelinkMap["System.Runtime.Serialization.SerializationBinder System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::get_Binder()"] = new RelinkMapEntry("XnaToFna.BinaryFormatterHelper", "System.Runtime.Serialization.SerializationBinder get_Binder(System.Runtime.Serialization.Formatters.Binary.BinaryFormatter)");
-                Modder.RelinkMap["System.Void System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::set_Binder(System.Runtime.Serialization.SerializationBinder)"] = new RelinkMapEntry("XnaToFna.BinaryFormatterHelper", "System.Void set_Binder(System.Runtime.Serialization.Formatters.Binary.BinaryFormatter,System.Runtime.Serialization.SerializationBinder)");
+                AddRelink("System.Void System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::.ctor()", RelinkTargets.BinaryFormatterHelper, "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter Create()");
+                AddRelink("System.Void System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::.ctor(System.Runtime.Serialization.ISurrogateSelector,System.Runtime.Serialization.StreamingContext)", RelinkTargets.BinaryFormatterHelper, "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter Create(System.Runtime.Serialization.ISurrogateSelector,System.Runtime.Serialization.StreamingContext)");
+                AddRelink("System.Runtime.Serialization.SerializationBinder System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::get_Binder()", RelinkTargets.BinaryFormatterHelper, "System.Runtime.Serialization.SerializationBinder get_Binder(System.Runtime.Serialization.Formatters.Binary.BinaryFormatter)");
+                AddRelink("System.Void System.Runtime.Serialization.Formatters.Binary.BinaryFormatter::set_Binder(System.Runtime.Serialization.SerializationBinder)", RelinkTargets.BinaryFormatterHelper, "System.Void set_Binder(System.Runtime.Serialization.Formatters.Binary.BinaryFormatter,System.Runtime.Serialization.SerializationBinder)");
             }
-            Modder.RelinkMap["System.Reflection.FieldInfo System.Type::GetField(System.String,System.Reflection.BindingFlags)"] = new RelinkMapEntry("XnaToFna.ProxyReflection.FieldInfoHelper", "System.Reflection.FieldInfo GetField(System.Type,System.String,System.Reflection.BindingFlags)");
+            AddRelink("System.Reflection.FieldInfo System.Type::GetField(System.String,System.Reflection.BindingFlags)", RelinkTargets.ProxyReflectionFieldInfoHelper, "System.Reflection.FieldInfo GetField(System.Type,System.String,System.Reflection.BindingFlags)");
 
             if (HookReflection)
             {
-                Modder.RelinkMap["System.Reflection.FieldInfo System.Type::GetField(System.String,System.Reflection.BindingFlags)"] = new RelinkMapEntry("XnaToFna.ProxyReflection.FieldInfoHelper", "System.Reflection.FieldInfo GetField(System.Type,System.String,System.Reflection.BindingFlags)");
-                Modder.RelinkMap["System.Reflection.FieldInfo System.Type::GetField(System.String)"] = new RelinkMapEntry("XnaToFna.ProxyReflection.FieldInfoHelper", "System.Reflection.FieldInfo GetField(System.Type,System.String)");
+                AddRelink("System.Reflection.FieldInfo System.Type::GetField(System.String,System.Reflection.BindingFlags)", RelinkTargets.ProxyReflectionFieldInfoHelper, "System.Reflection.FieldInfo GetField(System.Type,System.String,System.Reflection.BindingFlags)");
+                AddRelink("System.Reflection.FieldInfo System.Type::GetField(System.String)", RelinkTargets.ProxyReflectionFieldInfoHelper, "System.Reflection.FieldInfo GetField(System.Type,System.String)");
             }
-            Modder.RelinkMap["System.Void System.Threading.Thread::SetProcessorAffinity(System.Int32[])"] = new RelinkMapEntry("XnaToFna.X360Helper", "System.Void SetProcessorAffinity(System.Threading.Thread,System.Int32[])");
+            AddRelink("System.Void System.Threading.Thread::SetProcessorAffinity(System.Int32[])", RelinkTargets.X360Helper, "System.Void SetProcessorAffinity(System.Threading.Thread,System.Int32[])");
             foreach (XnaToFnaMapping mapping in Mappings)
             {
                 if (mapping.IsActive && mapping.Setup != null)
@@ -661,13 +743,13 @@ namespace XnaToFna
 
         public OpCode ShortToLongOp(OpCode op)
         {
-            string name = Enum.GetName(typeof(Code), op.Code);
+            string name = BclEnum.GetName(typeof(Code), op.Code);
             return !name.EndsWith("_S") ? op : (OpCode?)typeof(OpCodes).GetField(name.Substring(0, name.Length - 2))?.GetValue(null) ?? op;
         }
 
         public OpCode LongToShortOp(OpCode op)
         {
-            string name = Enum.GetName(typeof(Code), op.Code);
+            string name = BclEnum.GetName(typeof(Code), op.Code);
             return name.EndsWith("_S") ? op : (OpCode?)typeof(OpCodes).GetField(name + "_S")?.GetValue(null) ?? op;
         }
 
