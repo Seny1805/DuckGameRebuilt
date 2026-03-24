@@ -240,13 +240,13 @@ namespace DuckGame
                     }
                 }
             }
+            if (_team != null && _team.filter != _filter)
+            {
+                UpdateCape();
+                _shouldUpdateSprite = true;
+            }
             if (Network.isActive)
             {
-                if (_team != null && _team.filter != _filter)
-                {
-                    UpdateCape();
-                    _shouldUpdateSprite = true;
-                }
                 if (_networkCape < 0 && duck != null && duck.profile != null)
                 {
                     _networkCape = !duck.profile.localPlayer ? duck.profile.flagIndex : Global.data.flag;

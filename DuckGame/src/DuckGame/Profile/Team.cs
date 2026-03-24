@@ -93,6 +93,8 @@ namespace DuckGame
                 if (customConnection == null)
                     return false;
                 Profile profile = customConnection.profile;
+                if (customConnection == DuckNetwork.localConnection || profile != null && profile.localPlayer)
+                    return false;
                 if (profile != null && profile.muteHat)
                     return true;
                 bool filter = Options.Data.hatFilter == 2;
@@ -213,14 +215,14 @@ namespace DuckGame
                 string f = file;
                 ++totalLoadHats;
                 MonoMain.currentActionQueue.Enqueue(new LoadingAction(() =>
-               {
-                   currentLoadHat++;
-                   MonoMain.NloadMessage = "Loading Custom Hats (" + currentLoadHat.ToString() + "/" + totalLoadHats.ToString() + ")";
-                   Team team = !(pExtension == "png") ? Deserialize(f) : DeserializeFromPNG(File.ReadAllBytes(f), Path.GetFileNameWithoutExtension(f), f);
-                   if (team == null)
-                       return;
-                   deserializedTeams.Add(team);
-               },null, "Loading Custom Hats"));
+                {
+                    currentLoadHat++;
+                    MonoMain.NloadMessage = "Loading Custom Hats (" + currentLoadHat.ToString() + "/" + totalLoadHats.ToString() + ")";
+                    Team team = !(pExtension == "png") ? Deserialize(f) : DeserializeFromPNG(File.ReadAllBytes(f), Path.GetFileNameWithoutExtension(f), f);
+                    if (team == null)
+                        return;
+                    deserializedTeams.Add(team);
+                }, null, "Loading Custom Hats"));
             }
         }
 
@@ -892,7 +894,7 @@ namespace DuckGame
             [Metapixel(85, "No Quack Sound", "Removes the quack sound.")]
             public MDBool NoQuackSFX = new MDBool();
 
-             [DGR]
+            [DGR]
             [Metapixel(90, "Cape Length", "Amount of segments the cape will have from 0 to 24 (Default 10)")]
             public MDInt CapeLength = new MDInt
             {
@@ -936,14 +938,14 @@ namespace DuckGame
                 value = 0f,
                 range = 2.5f,
             };
-            
+
             [DGR]
             [Metapixel(111, "Passive particle quack toggle", "If present, passive particles will be toggled on and off when quacking")]
             public MDBool PassiveParticleToggle = new MDBool
             {
                 value = false
             };
-            
+
             [DGR]
             [Metapixel(112, "Passive particle condition", "The condition to when particles should spawn in passively, 0 = Always, 1 = Hat is being worn, 2 = Hat is not being worn, 3 = Currently quacking, 4 Currently not quacking, 5 Hat is held")]
             public MDInt PassiveParticleCondition = new MDInt
@@ -951,7 +953,7 @@ namespace DuckGame
                 value = 0,
                 range = 5
             };
-            
+
             [DGR]
             [Metapixel(113, "Passive particle override quack", "If present, quacking will not generate particles")]
             public MDBool PassiveParticleOverrideQuack = new MDBool
